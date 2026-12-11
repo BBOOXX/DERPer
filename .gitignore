@@ -1,0 +1,17 @@
+.DS_Store
+.env
+.env.*
+!.env.example
+/cert/
+/certs/
+/state/
+/derper-state/
+/work/
+/bin/
+/dist/
+*.key
+*.pem
+*.crt
+*.p12
+*.pfx
+*.log

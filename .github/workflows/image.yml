@@ -1,0 +1,199 @@
+# GitHub 会自动读取 .github/workflows 下的工作流文件
+# 整体流程 查询官方版本 -> 刷新基础镜像和 CA -> 判断是否重建 -> 构建检查 -> 发布
+# on 定义触发条件 jobs 定义任务 steps 按顺序执行各个步骤
+# uses 调用现成的 Action run 后面的缩进块是 Bash 命令
+# env 设置环境变量 脚本中通过 $NAME 读取
+# ${{ ... }} 是 GitHub Actions 表达式 $(command) 是 Bash 获取命令输出的写法
+# id 是步骤标识 后续用 steps.<id>.outputs.<name> 读取该步骤的输出
+# 向 $GITHUB_OUTPUT 写入 name=value 就会生成对应的步骤输出
+# name 是 Actions 页面显示的工作流名称
+name: Build DERPer
+
+on:
+  # 推送到 main 且修改了下列构建文件时运行 只改 README 不触发
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - .github/workflows/image.yml
+  # Pull Request 修改这些文件时也运行 供合并前检查 后面的发布条件会排除 PR
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - .github/workflows/image.yml
+  # 定时任务使用默认分支 cron 五项依次是分 时 日 月 星期
+  # timezone 指定北京时间 此处为每天 00:15 星号表示该项不限
+  schedule:
+    - cron: '15 0 * * *'
+      timezone: 'Asia/Shanghai'
+  # 允许在 GitHub 仓库的 Actions 页面手动点击 Run workflow
+  workflow_dispatch:
+
+# 所有 run 步骤使用 Bash 未处理的命令或管道错误会使步骤失败并阻止后续发布
+defaults:
+  run:
+    shell: bash
+
+# 同一分支的运行共用一个并发组 避免发布过程交叉执行
+# false 表示新触发的运行不会中断已经在执行的运行
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  image:
+    # 使用 GitHub 提供的临时 Ubuntu 机器执行 构建结束后机器会被回收
+    runs-on: ubuntu-24.04
+    # 整个任务最多运行 30 分钟 避免构建卡住后一直占用资源
+    timeout-minutes: 30
+    # 设置 GitHub 自动提供的临时 GITHUB_TOKEN 的权限
+    permissions:
+      contents: read
+      # 允许向 GitHub Container Registry 即 GHCR 推送镜像
+      packages: write
+    steps:
+      # 1. 拉取本仓库代码 跟随官方 v6 标签更新
+      - uses: actions/checkout@v6
+        with:
+          # 拉取后不在本地 Git 配置中保留登录凭证
+          persist-credentials: false
+
+      # 2. 查询官方最新稳定版 derper 与 Tailscale 共用源码仓库和发行版本
+      - name: Resolve official stable release
+        id: release
+        env:
+          # gh 命令通过这个环境变量使用 GitHub 自动提供的 Token
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(gh api repos/tailscale/tailscale/releases/latest --jq '.tag_name')
+          # 确认版本标签形如 v1.106.4 避免异常响应进入后续构建
+          [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          # 从该版本的 go.mod 读取编译所需的 Go 版本
+          go_version=$(curl --fail --silent --show-error --location \
+            --connect-timeout 10 --max-time 60 \
+            "https://raw.githubusercontent.com/tailscale/tailscale/$version/go.mod" \
+            | awk '$1 == "go" { print $2 }')
+          [[ "$go_version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]
+          # 同时记录上游提交 SHA 方便追溯镜像对应的源码
+          upstream_revision=$(gh api "repos/tailscale/tailscale/commits/$version" --jq '.sha')
+          # GITHUB_REPOSITORY 形如 BBOOXX/DERPer 双逗号将镜像路径转为小写
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          printf 'version=%s\ngo_version=%s\nimage=%s\nupstream_revision=%s\n' \
+            "$version" "$go_version" "$image" "$upstream_revision" >> "$GITHUB_OUTPUT"
+
+      # 3. 只在 main 的非 PR 运行中 使用 GitHub 自动提供的 Token 登录 GHCR
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      # 4. 获取编译镜像与证书来源镜像的当前版本 并刷新 CA 包
+      - name: Resolve base images and refresh CA certificates
+        id: bases
+        env:
+          GO_VERSION: ${{ steps.release.outputs.go_version }}
+        run: |
+          # 例如从 1.27.4 提取 1.27 让官方 Go 镜像跟进该分支的最新补丁
+          go_minor=$(awk -F. '{print $1 "." $2}' <<< "$GO_VERSION")
+          go_tag="golang:$go_minor-alpine"
+          # 同一个镜像标签可以更新 digest 是内容指纹 用它固定本次构建输入
+          go_digest=$(docker buildx imagetools inspect "$go_tag" --format '{{json .Manifest}}' | jq -er '.digest')
+          ca_digest=$(docker buildx imagetools inspect alpine:3 --format '{{json .Manifest}}' | jq -er '.digest')
+          [[ "$go_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$ca_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          go_image="$go_tag@$go_digest"
+          ca_image="alpine:3@$ca_digest"
+          # 只重建 Dockerfile 中的 certificates 阶段 此时还不编译 derper
+          # CA 包可能在基础镜像未变时更新 因此每次跳过缓存刷新 Alpine 软件源
+          docker build -f Dockerfile --pull --no-cache --target certificates \
+            --build-arg "CA_IMAGE=$ca_image" --tag derper:certificates .
+          # 记录实际 CA 文件的指纹 后面用它判断内容是否变化
+          ca_sha256=$(docker run --rm derper:certificates \
+            sha256sum /etc/ssl/certs/ca-certificates.crt | awk '{print $1}')
+          [[ "$ca_sha256" =~ ^[0-9a-f]{64}$ ]]
+          printf 'go_image=%s\nca_image=%s\nca_sha256=%s\n' \
+            "$go_image" "$ca_image" "$ca_sha256" >> "$GITHUB_OUTPUT"
+
+      # 5. 定时运行时比较构建输入 内容未变就跳过完整构建和发布
+      - name: Check whether a scheduled build is needed
+        id: build
+        env:
+          IMAGE: ${{ steps.release.outputs.image }}
+          VERSION: ${{ steps.release.outputs.version }}
+          UPSTREAM_REVISION: ${{ steps.release.outputs.upstream_revision }}
+          GO_IMAGE: ${{ steps.bases.outputs.go_image }}
+          CA_IMAGE: ${{ steps.bases.outputs.ca_image }}
+          CA_SHA256: ${{ steps.bases.outputs.ca_sha256 }}
+        run: |
+          # 计算当前提交中构建文件的指纹 让构建脚本修改也能触发重建
+          source_hash=$(git ls-tree -r HEAD -- Dockerfile .dockerignore .github/workflows/image.yml | sha256sum | awk '{print $1}')
+          # 将源码版本 基础镜像 CA 和构建文件合并为一个指纹
+          inputs=$(printf '%s\n' "$VERSION" "$UPSTREAM_REVISION" "$GO_IMAGE" "$CA_IMAGE" "$CA_SHA256" "$source_hash" \
+            | sha256sum | awk '{print $1}')
+          printf 'inputs=%s\n' "$inputs" >> "$GITHUB_OUTPUT"
+          # 只有定时运行才查询上次发布的指纹 手动运行和 push 会直接重建
+          # 镜像不存在或元数据读取失败时 previous 保持为空 因而继续构建
+          previous=''
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            if metadata=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Image}}'); then
+              # 两种镜像元数据格式的配置位置不同 此处都取 io.derper.inputs 标签
+              previous=$(jq -r '(.config // .["linux/amd64"].config).Labels["io.derper.inputs"] // ""' <<< "$metadata")
+            fi
+          fi
+          # needed 输出给后面的 if 使用 GITHUB_STEP_SUMMARY 用于显示运行摘要
+          if [[ "$previous" == "$inputs" ]]; then
+            echo 'needed=false' >> "$GITHUB_OUTPUT"
+            echo 'DERPer source, base images and CA certificates are unchanged.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'needed=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      # 6. 构建最终镜像并确认 derper 版本
+      - name: Build image and check version
+        if: steps.build.outputs.needed == 'true'
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          UPSTREAM_REVISION: ${{ steps.release.outputs.upstream_revision }}
+          GO_IMAGE: ${{ steps.bases.outputs.go_image }}
+          CA_IMAGE: ${{ steps.bases.outputs.ca_image }}
+          CA_SHA256: ${{ steps.bases.outputs.ca_sha256 }}
+          INPUTS: ${{ steps.build.outputs.inputs }}
+        run: |
+          # --build-arg 传给 Dockerfile 的 ARG 使用刚才确定的版本和基础镜像
+          # --label 将构建来源和指纹写进镜像元数据 --tag 给本地镜像起名
+          docker build -f Dockerfile \
+            --build-arg "DERP_VERSION=$VERSION" \
+            --build-arg "GO_IMAGE=$GO_IMAGE" \
+            --build-arg "CA_IMAGE=$CA_IMAGE" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "io.tailscale.revision=$UPSTREAM_REVISION" \
+            --label "io.derper.go-image=$GO_IMAGE" \
+            --label "io.derper.ca-image=$CA_IMAGE" \
+            --label "io.derper.ca-sha256=$CA_SHA256" \
+            --label "io.derper.inputs=$INPUTS" \
+            --tag derper:check .
+          # 运行镜像确认版本号 ${VERSION#v} 去掉版本标签开头的 v
+          actual=$(docker run --rm derper:check --version)
+          [[ "$actual" == "${VERSION#v}" ]]
+
+      # 7. 前面的步骤成功 且本次需要构建并来自 main 的非 PR 运行时才发布
+      - name: Publish image
+        if: steps.build.outputs.needed == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          IMAGE: ${{ steps.release.outputs.image }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          # 运行编号和重试次数组成独立构建标签 可用来回退到这一次构建
+          build_tag="$VERSION-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          # 三个标签指向同一个镜像 独立构建标签保留该次构建 latest 和版本标签随更新移动
+          # 版本标签最后发布 让定时检查在前面标签发布成功后才读到新的构建指纹
+          for tag in "$build_tag" latest "$VERSION"; do
+            docker tag derper:check "$IMAGE:$tag"
+            docker push "$IMAGE:$tag"
+          done
+          # 把发布地址和回退标签写到 GitHub Actions 本次运行的摘要页面
+          printf 'Published %s:%s and %s:latest\n\nRollback tag: %s:%s\n' \
+            "$IMAGE" "$VERSION" "$IMAGE" "$IMAGE" "$build_tag" >> "$GITHUB_STEP_SUMMARY"
